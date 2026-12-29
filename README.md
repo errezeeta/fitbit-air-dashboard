@@ -1,3 +1,5 @@
+> **Archivado.** La app ahora es [Sismo](https://github.com/errezeeta/sismo), escrita de nuevo.
+
 # Fitbit Air health dashboard (working title)
 
 Private Android app for a Pixel 9. The UI is finished on demo data; real Google Health data is served by the private Cloud Run backend in `backend/`.
