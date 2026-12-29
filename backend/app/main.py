@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Response
 from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -24,18 +24,24 @@ from backend.app.assistant_reply import (
     parse_reply,
 )
 from backend.app.auth_service import GoogleAuthService
+from backend.app.google_client import CachedTokenStore, GoogleClient, GoogleError
 from backend.app.google_health import GoogleHealthClient
 from backend.app.hermes_client import HermesClient
+from backend.app.sismo import MAX_DAYS, Sismo
 from backend.app.oauth import (
+    GOOGLE_DEVICE_SCOPE,
     build_google_authorization_url,
     create_oauth_state,
     verify_oauth_state,
 )
 from backend.app.secret_store import GoogleRefreshTokenSecret
-from backend.app.tokens import verify_token
+from backend.app.auth_service import SESSION_TTL_SECONDS
+from backend.app.tokens import sign_token, verify_token
 
 
 MOBILE_CALLBACK_URI = "fitbitair://oauth/callback"
+SISMO_CALLBACK_URI = "sismo://oauth/callback"
+SESSION_RENEW_AFTER_SECONDS = 24 * 60 * 60
 
 # Google's numbers move slowly, so a short cache turns "open the app again" from
 # four Google round trips into an instant answer. Keyed by day so a new day never
@@ -132,6 +138,7 @@ def create_app(
     auth_service=None,
     health_client=None,
     hermes_client=None,
+    sismo: Sismo | None = None,
     http_client: httpx.Client | None = None,
 ) -> FastAPI:
     settings = settings or AppSettings.from_environment()
@@ -143,6 +150,9 @@ def create_app(
             project_id=settings.google_project_id,
             secret_name=settings.refresh_token_secret_name,
         )
+
+    if refresh_token_store is not None:
+        refresh_token_store = CachedTokenStore(refresh_token_store)
 
     oauth_ready = all(
         (
@@ -183,6 +193,15 @@ def create_app(
             http_client=http_client,
             refresh_token_store=refresh_token_store,
         )
+    if sismo is None and health_ready:
+        sismo = Sismo(
+            GoogleClient(
+                client_id=settings.google_client_id,
+                client_secret=settings.google_client_secret,
+                http_client=http_client,
+                store=refresh_token_store,
+            )
+        )
     if hermes_client is None and settings.hermes_api_base_url and settings.hermes_api_server_key:
         hermes_client = HermesClient(
             api_base_url=settings.hermes_api_base_url,
@@ -204,7 +223,7 @@ def create_app(
 
     app = FastAPI(
         title="Fitbit Air private health backend",
-        version="0.3.0",
+        version="1.0.0",
         lifespan=lifespan,
     )
 
@@ -226,6 +245,8 @@ def create_app(
     def google_auth_start(
         app_state: str = Query(min_length=16, max_length=128),
         code_challenge: str = Query(pattern=r"^[A-Za-z0-9_-]{43}$"),
+        client: Literal["", "sismo"] = Query(default=""),
+        device: bool = Query(default=False),
     ) -> dict[str, str]:
         if not oauth_ready:
             raise HTTPException(status_code=503, detail="Google OAuth is not configured")
@@ -233,11 +254,13 @@ def create_app(
             app_state=app_state,
             code_challenge=code_challenge,
             secret=settings.app_signing_secret,
+            client=client,
         )
         authorization_url = build_google_authorization_url(
             client_id=settings.google_client_id,
             redirect_uri=settings.google_redirect_uri,
             signed_state=state,
+            extra_scopes=(GOOGLE_DEVICE_SCOPE,) if device else (),
         )
         return {"authorizationUrl": authorization_url, "state": state}
 
@@ -249,7 +272,7 @@ def create_app(
     ) -> RedirectResponse:
         if error:
             response = RedirectResponse(
-                f"{MOBILE_CALLBACK_URI}?error=authorization_cancelled", status_code=303
+                f"{_callback_uri(state, settings)}?error=authorization_cancelled", status_code=303
             )
             _set_private_redirect_headers(response)
             return response
@@ -269,7 +292,7 @@ def create_app(
             raise HTTPException(status_code=400, detail="OAuth callback is invalid") from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=502, detail="Google token exchange failed") from exc
-        target = f"{MOBILE_CALLBACK_URI}?{urlencode({'handoff': handoff, 'app_state': state_claims['app_state']})}"
+        target = f"{_callback_uri(state, settings)}?{urlencode({'handoff': handoff, 'app_state': state_claims['app_state']})}"
         response = RedirectResponse(target, status_code=303)
         _set_private_redirect_headers(response)
         return response
@@ -462,6 +485,63 @@ def create_app(
                 "Connection": "keep-alive",
             },
         )
+
+    def _sismo_session(authorization: str | None, timezone_name: str) -> tuple[dict, ZoneInfo]:
+        if sismo is None:
+            raise HTTPException(status_code=503, detail="not_configured")
+        session = _session_claims(authorization, settings)
+        if (
+            session.get("email", "").casefold() != settings.allowed_email.casefold()
+            or session.get("scope") != "dashboard"
+        ):
+            raise HTTPException(status_code=403, detail="not_allowed")
+        try:
+            return session, ZoneInfo(timezone_name)
+        except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail="bad_timezone") from exc
+
+    def _ask_google(load) -> dict:
+        try:
+            return load()
+        except GoogleError as exc:
+            # 409: lo arregla el usuario volviendo a conectar. 502: esperar.
+            status = 502 if exc.code == "google_unavailable" else 409
+            raise HTTPException(status_code=status, detail=exc.code) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail="google_unavailable") from exc
+
+    @app.get("/v2/sync")
+    def sismo_sync(
+        response: Response,
+        timezone_name: str = Query(alias="timezone", min_length=1, max_length=100),
+        days: int = Query(default=MAX_DAYS, ge=1, le=MAX_DAYS),
+        authorization: str | None = Header(default=None),
+    ) -> dict:
+        session, zone = _sismo_session(authorization, timezone_name)
+        payload = _ask_google(lambda: sismo.sync(zone=zone, days=days))
+        response.headers["Cache-Control"] = "no-store"
+        # Usar la app mantiene la sesión viva: no caduca a los 30 días.
+        now = int(time.time())
+        if now - int(session.get("iat") or 0) > SESSION_RENEW_AFTER_SECONDS:
+            response.headers["X-Sismo-Session"] = sign_token(
+                {**session, "iat": now, "exp": now + SESSION_TTL_SECONDS},
+                secret=settings.app_signing_secret,
+            )
+        return payload
+
+    @app.get("/v2/day")
+    def sismo_day(
+        response: Response,
+        day: date = Query(alias="date"),
+        timezone_name: str = Query(alias="timezone", min_length=1, max_length=100),
+        authorization: str | None = Header(default=None),
+    ) -> dict:
+        _, zone = _sismo_session(authorization, timezone_name)
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return _ask_google(lambda: sismo.day(zone=zone, day=day))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="bad_date") from exc
 
     def _require_bridge_key(candidate: str | None) -> None:
         if not bridge_ready:
@@ -679,6 +759,15 @@ def _assistant_stream(
 
 def _sse_event(payload: dict) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _callback_uri(state: str | None, settings: AppSettings) -> str:
+    """A qué app vuelve el navegador; lo dice el estado, que va firmado."""
+    try:
+        claims = verify_oauth_state(state or "", secret=settings.app_signing_secret)
+    except ValueError:
+        return MOBILE_CALLBACK_URI
+    return SISMO_CALLBACK_URI if claims.get("client") == "sismo" else MOBILE_CALLBACK_URI
 
 
 def _session_claims(authorization: str | None, settings: AppSettings) -> dict:

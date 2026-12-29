@@ -14,6 +14,8 @@ GOOGLE_HEALTH_SCOPES = (
     "https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly",
     "https://www.googleapis.com/auth/googlehealth.sleep.readonly",
 )
+# Solo hace falta para la batería y la última sincronización de la pulsera.
+GOOGLE_DEVICE_SCOPE = "https://www.googleapis.com/auth/googlehealth.settings.readonly"
 OAUTH_STATE_ISSUER = "fitbit-air-oauth"
 OAUTH_STATE_AUDIENCE = "fitbit-air-mobile"
 OAUTH_STATE_TTL_SECONDS = 600
@@ -26,6 +28,7 @@ def create_oauth_state(
     code_challenge: str,
     secret: str,
     now: int | None = None,
+    client: str = "",
 ) -> str:
     if not app_state or not code_challenge:
         raise ValueError("app state and code challenge are required")
@@ -36,6 +39,7 @@ def create_oauth_state(
             "aud": OAUTH_STATE_AUDIENCE,
             "app_state": app_state,
             "code_challenge": code_challenge,
+            "client": client,
             "iat": issued_at,
             "exp": issued_at + OAUTH_STATE_TTL_SECONDS,
         },
@@ -74,6 +78,7 @@ def build_google_authorization_url(
     client_id: str,
     redirect_uri: str,
     signed_state: str,
+    extra_scopes: tuple[str, ...] = (),
 ) -> str:
     """Build a server-side OAuth URL with only the dashboard's read scopes."""
     query = urlencode(
@@ -81,7 +86,7 @@ def build_google_authorization_url(
             "client_id": client_id,
             "redirect_uri": redirect_uri,
             "response_type": "code",
-            "scope": " ".join(("openid", "email", *GOOGLE_HEALTH_SCOPES)),
+            "scope": " ".join(("openid", "email", *GOOGLE_HEALTH_SCOPES, *extra_scopes)),
             "access_type": "offline",
             "prompt": "consent",
             "state": signed_state,
